@@ -245,3 +245,14 @@ body.presenter .grid2 { grid-template-columns: 1fr; }
 body.presenter .symbols { font-size: 56px; }
 body.presenter .decoded { font-size: 48px; }
 body.presenter #strip { height: min(40vh, 420px) !important; }
+#kbmode.on { background: var(--yellow); border-color: var(--yellow); color: var(--bg); }
+#keyheard.ok { color: var(--green); } #keyheard.warn { color: var(--warn); }
+
+/* ---- packet identity (magic byte / node ID) ---- */
+.identrow { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin: 10px 0; }
+.identin { width: 72px; font-family: var(--mono); text-align: center; text-transform: none; }
+.identin.bad { outline: 2px solid var(--err); }
+#identline { font-size: 13px; } #identline.warn { color: var(--warn); }
+
+/* the hidden attribute always wins over a display rule */
+[hidden] { display: none !important; }

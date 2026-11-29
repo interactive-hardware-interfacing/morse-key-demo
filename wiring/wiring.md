@@ -49,5 +49,5 @@ No hardware. Tick “Keyboard mode” on the page and hold the spacebar.
 ## Notes
 
 - Both wireless boards pin Wi-Fi channel 6.
-- Tick **Audio** on the page for the sidetone; browsers only start sound
-  after a click.
+- The page sounds the sidetone (on by default; the browser starts it on your
+  first click or keypress). Untick **Sound** for a silent room.

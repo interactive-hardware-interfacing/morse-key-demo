@@ -6,7 +6,7 @@ into letters in real time. Works three ways — **wired** (one board), **wireles
 all). Over Web Serial, no install, no server.
 
 **Live page:** <https://interactive-hardware-interfacing.github.io/morse-key-demo/>
-· **Keyboard mode** and **Try without hardware** work on any laptop.
+· **⌨ Keyboard key** and **Try without hardware** work on any laptop.
 
 Part of [Interactive Hardware Interfacing](https://interactive-hardware-interfacing.github.io/).
 Self-contained — copies nothing from the other demos at runtime.
@@ -17,13 +17,20 @@ Self-contained — copies nothing from the other demos at runtime.
 - **Now sending** (live dots/dashes) and **Decoded** (the letters).
 - A **Morse alphabet** chart that highlights the pattern as you key it.
 - A **dit-length** slider to match anyone’s speed.
+- Sound on by default (the browser lets it start on your first click or keypress).
 
 ## Three ways to drive it
 
 - **Wired** — one XIAO C3 with a button between D1 and GND, into the laptop.
 - **Wireless** — a remote key board + a bridge board with nothing wired to it, over ESP-NOW.
-- **Keyboard** — tick *Keyboard mode* and hold SPACE. Zero hardware; the backup
+- **Keyboard** — click *⌨ Keyboard key* and hold SPACE. Zero hardware; the backup
   if a board dies mid-tour.
+
+Over the air each edge carries the key board's own timestamp and a sequence
+number, goes out twice, and a once-a-second heartbeat catches a lost release,
+so the wireless rhythm matches the wired one. Frames carry the kit's **magic
+byte** and the key's **ID**; the bridge only listens to its own key (set both
+on the page).
 
 Two firmware files, [`firmware/key/code.py`](firmware/key/code.py) and
 [`firmware/bridge/code.py`](firmware/bridge/code.py); a board is whichever it
@@ -37,7 +44,8 @@ The page does it. Open the **Firmware** tab, plug in a XIAO ESP32-C3, click
 **Install key** or **Install bridge**, pick the port. The page writes `code.py` through
 CircuitPython's raw REPL over Web Serial (the C3 has no `CIRCUITPY` drive, so
 this is the only USB path), verifies size and CRC32 on the board, reboots it,
-and waits for the firmware's first `{"t":"hello"}` line.
+and waits for the firmware's first `{"t":"hello"}` line. It sets the `MAGIC`
+and `NODE_ID` lines to the page's values first.
 
 A board that has never run CircuitPython needs it installed once: download
 the `.bin` for the XIAO ESP32-C3 from

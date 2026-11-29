@@ -3,9 +3,11 @@
 /*
  * app.js — morse-key-demo UI.
  * Three input paths, one decoder:
- *   - Connect bridge: edges arrive over serial (wired or wireless firmware)
+ *   - Keyboard key: hold the SPACEBAR as a straight key, zero hardware
+ *   - Connect board: edges arrive over serial (wired key, or wireless bridge)
  *   - Try without hardware: the simulator keys "SOS HI"
- *   - Keyboard mode: hold the SPACEBAR as a straight key, zero hardware
+ * Switching source (or a board rebooting) resets the decoder and the strip:
+ * each source has its own clock, and mixing them makes stray letters.
  * Shows a timing strip, live dit/dah symbols, decoded letters, and an
  * alphabet chart that highlights the current pattern.
  */
@@ -17,13 +19,24 @@ import { initViews } from './views.js';
 import { initInstall } from './install.js';
 import { initPresenter } from './presenter.js';
 import { CaptureLogger, bindLogPanel } from './logger.js';
+import { createIdent, hex2 } from './ident.js';
 
 const $ = s => document.querySelector(s);
 const logEl = $('#log');
 function log(t) { logEl.textContent += t; if (logEl.textContent.length > 20000) logEl.textContent = logEl.textContent.slice(-15000); logEl.scrollTop = logEl.scrollHeight; }
 function cssVar(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
 
-let bridge = null, simulated = false, keyboardMode = false;
+let bridge = null, simulated = false, keyboardMode = false, role = null;
+
+// ---- wireless filter: magic byte + key ID (only the bridge uses them) ----
+const ident = createIdent('morse-key-demo', { anyNode: true });
+ident.bind($('#identMagic'), $('#identNode'));
+ident.bind($('#fwMagic'), $('#fwNode'));
+ident.onChange(async () => {
+  if (!bridge || role !== 'bridge') return;
+  try { await ident.sendToBridge(bridge); log(`→ MAGIC ${ident.get().magic} / NODE ${ident.get().node}\n`); } catch (e) { log('[error] ' + e.message + '\n'); }
+});
+function keyHeard(yes) { const el = $('#keyheard'); el.textContent = yes == null ? '' : yes ? '● key heard' : '○ key not heard (off, out of range, or other magic/ID)'; el.className = 'inline ' + (yes ? 'ok' : 'warn'); }
 let decoder = new MorseDecoder(Number($('#dit').value));
 let decoded = '';
 let currentSymbols = '';
@@ -114,6 +127,15 @@ function applyEvents(evs) {
   }
 }
 
+// ---- start over: a new source has its own clock ----
+function resetTiming() {
+  decoder = new MorseDecoder(Number($('#dit').value));
+  currentSymbols = ''; $('#symbols').textContent = ''; highlightPattern('');
+  trace.length = 0; keyState = false; baseMs = null; lastEdgeMs = null; lastEdgePerf = null;
+  silence();
+  drawStrip();
+}
+
 // ---- sidetone audio (Web Audio): beep while the key is down ----
 let audioCtx = null, osc = null, gain = null;
 function ensureAudio() {
@@ -171,53 +193,92 @@ let perfBase = performance.now();
 
 // ---- line handler ----
 function setMode(text) { $('#mode').textContent = text; }
-function onLine(obj) {
-  if (obj.t === 'hello') { setMode(obj.role === 'bridge' ? 'Wireless' : 'Wired'); log(`[board] role ${obj.role}${obj.simulated ? ' (sim)' : ''}\n`); return; }
-  if (obj.t === 'idle') return;
-  if (obj.t === 'edge') onEdge(!!obj.down, typeof obj.ms === 'number' ? obj.ms : Date.now());
+function setRole(r) {
+  role = r;
+  setMode(r === 'bridge' ? 'Wireless' : r === 'key' ? 'Wired' : r || '—');
+  $('#identwrap').hidden = r !== 'bridge';
+  $('#logcmd').disabled = $('#logsend').disabled = r !== 'bridge' || simulated;
 }
+function onLine(obj) {
+  if (obj.t === 'hello') {
+    // A hello means a (re)booted board: its clock restarted, so start the decoder over.
+    resetTiming();
+    setRole(obj.simulated ? 'Simulator' : obj.role);
+    log(`[board] role ${obj.role}${obj.proto ? ', proto ' + obj.proto : ''}${obj.simulated ? ' (sim)' : ''}\n`);
+    if (obj.role === 'bridge' && !simulated) {
+      if (!(obj.proto >= 2)) log('[warn] older bridge firmware (no key ID filter, no heartbeat). Reinstall both boards from the Firmware tab.\n');
+      if (obj.magic != null) $('#identline').textContent = `bridge listens for magic ${hex2(obj.magic)}, ${obj.node ? 'key ' + obj.node : 'any key'}`;
+      const v = ident.get();
+      if (obj.magic !== v.magic || obj.node !== v.node) ident.sendToBridge(bridge).catch(() => {});
+    }
+    return;
+  }
+  if (obj.t === 'cfg') {
+    if (role !== 'bridge') setRole('bridge');    // a bridge that was already running answers CFG? instead of hello
+    $('#identline').textContent = `bridge listens for magic ${hex2(obj.magic)}, ${obj.node ? 'key ' + obj.node : 'any key'}`;
+    return;
+  }
+  if (obj.t === 'error') { log(`[bridge error] ${obj.msg}\n`); return; }
+  if (obj.t === 'stats') { if (obj.lost > lostSeen) log(`[bridge] ${obj.lost - lostSeen} key edge(s) lost on the air\n`); lostSeen = obj.lost; return; }
+  if (obj.t === 'idle') { keyHeard(false); if (keyState) onEdge(false, boardNow()); return; }
+  if (obj.t === 'edge') {
+    if (role === 'bridge') keyHeard(true);
+    if (obj.late) log('[bridge] a key edge was lost; the key\'s heartbeat put it right\n');
+    onEdge(!!obj.down, typeof obj.ms === 'number' ? obj.ms : Date.now());
+  }
+}
+let lostSeen = 0;
 
 // ---- keyboard mode: spacebar as a straight key ----
 let spaceDown = false;
+// Typing in a text box (the mark label, the serial box) is not keying.
+const typing = e => e.target instanceof HTMLElement && e.target.matches('input:not([type=checkbox]):not([type=range]), textarea, select');
 function kbDown(e) {
-  if (!keyboardMode || e.code !== 'Space' || e.repeat || views.current) return;
+  if (!keyboardMode || e.code !== 'Space' || e.repeat || views.current || typing(e)) return;
   e.preventDefault(); if (spaceDown) return; spaceDown = true;
   onEdge(true, performance.now() - perfBase);
 }
 function kbUp(e) {
-  if (!keyboardMode || e.code !== 'Space' || views.current) return;
+  if (!keyboardMode || e.code !== 'Space' || views.current || !spaceDown) return;
   e.preventDefault(); spaceDown = false;
   onEdge(false, performance.now() - perfBase);
 }
 window.addEventListener('keydown', kbDown);
 window.addEventListener('keyup', kbUp);
+// Alt-tab with the spacebar held: the keyup never comes, so release it here.
+window.addEventListener('blur', () => { if (spaceDown) { spaceDown = false; onEdge(false, performance.now() - perfBase); } });
+
+// Browsers only allow sound after a click or keypress; unlock it on the first one.
+const unlockAudio = () => { if ($('#audio').checked) { ensureAudio(); if (audioCtx?.state === 'suspended') audioCtx.resume(); } };
+window.addEventListener('pointerdown', unlockAudio, { once: true });
+window.addEventListener('keydown', unlockAudio, { once: true });
 
 // ---- controls ----
 function setStatus(t, c) { if (!c && !keyboardMode && logger.recording) logger.stop(); paintLog(logger); $('#status').textContent = t; $('#status').className = c ? 'ok' : ''; $('#connect').disabled = c || keyboardMode; $('#sim').disabled = c || keyboardMode; $('#disconnect').disabled = !c; }
 
 async function start(useSim) {
   simulated = useSim;
+  resetTiming(); lostSeen = 0; keyHeard(null);
   bridge = useSim ? new SimBridge() : new Bridge();
   bridge.onLine = onLine;
   bridge.onRaw = t => { if (!useSim) log(t); };
   bridge.onClose = e => { silence(); keyState = false; log(`\n[closed] ${e?.message || ''}\n`); setStatus('Disconnected', false); bridge = null; };
-  try { log(useSim ? '[sim] starting\n' : '[serial] requesting port\n'); await bridge.connect(); setStatus(useSim ? 'Simulator running' : 'Bridge connected', true); }
+  try {
+    log(useSim ? '[sim] starting\n' : '[serial] requesting port\n'); await bridge.connect(); setStatus(useSim ? 'Simulator running' : 'Board connected', true);
+    // A board that was already running never says hello. A bridge answers CFG? (and
+    // learns our filter); a key board ignores both lines.
+    if (!useSim) { await ident.sendToBridge(bridge); await bridge.send('CFG?'); }
+  }
   catch (e) { log(`[error] ${e.message}\n`); setStatus(e.message, false); bridge = null; }
 }
-async function stop() { silence(); keyState = false; if (bridge) { try { await bridge.disconnect(); } catch {} } bridge = null; setStatus('Not connected', false); log('[disconnected]\n'); }
+async function stop() { silence(); keyState = false; if (bridge) { try { await bridge.disconnect(); } catch {} } bridge = null; setRole(null); keyHeard(null); setStatus('Not connected', false); log('[disconnected]\n'); }
 
 $('#connect').addEventListener('click', () => start(false));
 $('#sim').addEventListener('click', () => start(true));
 $('#disconnect').addEventListener('click', stop);
 $('#clear').addEventListener('click', () => {
-  decoded = ''; currentSymbols = '';
-  $('#decoded').textContent = ''; $('#symbols').textContent = '';
-  decoder = new MorseDecoder(Number($('#dit').value));
-  highlightPattern('');
-  // also clear the timing waveform and stop any tone that was sounding
-  trace.length = 0; keyState = false; baseMs = null; lastEdgeMs = null; lastEdgePerf = null;
-  silence();
-  drawStrip();
+  decoded = ''; $('#decoded').textContent = '';
+  resetTiming();     // also clears the timing waveform and stops any tone
 });
 
 $('#dit').addEventListener('input', () => { $('#ditval').textContent = $('#dit').value; decoder.setDit(Number($('#dit').value)); });
@@ -227,13 +288,26 @@ $('#audio').addEventListener('change', () => {
   else silence();
 });
 
-$('#kbmode').addEventListener('change', () => {
-  keyboardMode = $('#kbmode').checked;
+async function sendRaw() {
+  const cmd = $('#logcmd').value.trim(); if (!cmd || !bridge) return;
+  $('#logcmd').value = '';
+  try { await bridge.send(cmd); log('→ ' + cmd + '\n'); } catch (e) { log('[error] ' + e.message + '\n'); }
+}
+$('#logsend').addEventListener('click', sendRaw);
+$('#logcmd').addEventListener('keydown', e => { if (e.key === 'Enter') sendRaw(); });
+
+$('#kbmode').addEventListener('click', async () => {
+  keyboardMode = !keyboardMode;
+  $('#kbmode').setAttribute('aria-pressed', String(keyboardMode));
+  $('#kbmode').classList.toggle('on', keyboardMode);
+  $('#kbmode').blur();          // so the spacebar doesn't "click" the button again
+  if (keyboardMode && bridge) await stop();
+  resetTiming();
+  unlockAudio();
   if (keyboardMode) document.body.dataset.nohotkey = '1'; else delete document.body.dataset.nohotkey;   // spacebar keys; P must not flip presenter
-  setMode(keyboardMode ? 'Keyboard' : 'Hardware');
+  setMode(keyboardMode ? 'Keyboard' : '—');
   $('#kbhint').hidden = !keyboardMode;
-  if (keyboardMode && bridge) stop();
-  setStatus(keyboardMode ? 'Keyboard mode' : 'Not connected', false);
+  setStatus(keyboardMode ? 'hold SPACE' : 'Not connected', false);
 });
 
 // ---- doc views + firmware install ----
@@ -243,6 +317,7 @@ const views = initViews(
   [...document.querySelectorAll('nav a[data-view]')],
 );
 initInstall({
+  ident,
   installBridge: $('#fwInstallBridge'), installKey: $('#fwInstallKey'), status: $('#fwStatus'), bar: $('#fwBar'), log: $('#fwLog'), noRepl: $('#fwNoRepl'),
   cpFile: $('#cpFile'), cpLoad: $('#cpLoad'), cpName: $('#cpName'), cpFlash: $('#cpFlash'),
 }, { releaseSerial: async () => { if (bridge && !simulated) await stop(); } });
@@ -264,4 +339,4 @@ if (!navigator.serial) $('#nowebserial').hidden = false;
 buildAlphabet();
 setStatus('Not connected', false);
 setMode('—');
-log('Ready. Tick Keyboard mode and hold SPACE, or connect a key board, or try the simulator.\n');
+log('Ready. Click ⌨ Keyboard key and hold SPACE, or connect a board, or try the simulator.\n');

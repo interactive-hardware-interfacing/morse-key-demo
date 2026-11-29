@@ -21,7 +21,7 @@ const FIRMWARE = { bridge: 'firmware/bridge/code.py', key: 'firmware/key/code.py
 const EXPECT_BOARD = /xiao_esp32c3/i;
 
 /**
- * @param {object} ui   { installBridge, installKey, status, bar, log, noRepl, cpFile, cpLoad, cpName, cpFlash }
+ * @param {object} ui   { ident, installBridge, installKey, status, bar, log, noRepl, cpFile, cpLoad, cpName, cpFlash }
  * @param {object} opts { releaseSerial: () => Promise<void> }   closes the instrument's own port first
  */
 export function initInstall(ui, { releaseSerial = async () => {} } = {}) {
@@ -56,7 +56,14 @@ export function initInstall(ui, { releaseSerial = async () => {} } = {}) {
       phase(`fetching ${path}`);
       const r = await fetch(path, { cache: 'no-cache' });
       if (!r.ok) throw new Error(`could not fetch ${path} (${r.status})`);
-      const text = await r.text();
+      let text = await r.text();
+      // Bake the page's magic byte (and node ID, where the file has one) into the file.
+      if (ui.ident) {
+        const hasNode = /^NODE_ID\s*=/m.test(text);
+        text = ui.ident.patchFirmware(text, { nodeId: hasNode });
+        log('set ' + (hasNode ? ui.ident.describe() : ui.ident.describe().split(',')[0]), 'ok');
+      }
+      if (ui.patch) text = ui.patch(role, text, log);
       log(`${path}: ${text.length} bytes`);
 
       phase('choose the board\'s port in the chooser');
